@@ -60,6 +60,12 @@ Die Zeiten lassen sich über `releaseDebounce`, `repeatDelay`, `repeatInterval` 
 
 `start()` und `stop()` schalten ein und aus. Die zuletzt verbundene Fernbedienung wird in den UserDefaults gemerkt (`storageKey` im Initialisierer, `nil` für nichts merken) und beim nächsten Start direkt wieder verbunden. `forgetRemote()` vergisst sie.
 
+## Beispiel: VarioPad
+
+In VarioPad lässt sich jeder der zehn Richtungen eine Aktion zuordnen. So sieht die Einstellung mit verbundener AeroRemote aus. „Taste n“ ist Feld n − 1 in der Tabelle unten: Taste 1 ist der obere Joystick nach oben, Taste 10 das Drücken des unteren.
+
+<img src="docs/variopad-settings.jpg" alt="VarioPad-Einstellung mit der Tastenbelegung der AeroRemote" width="600">
+
 ## Die Schnittstelle im Detail
 
 Die AeroRemote nutzt die Bluetooth-Standarddienste, keine eigene Datenübertragung.
