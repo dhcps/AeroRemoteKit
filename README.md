@@ -60,6 +60,12 @@ The timings can be changed with `releaseDebounce`, `repeatDelay`, `repeatInterva
 
 `start()` and `stop()` switch it on and off. The last connected remote is remembered in UserDefaults (`storageKey` in the initialiser, `nil` to remember nothing) and reconnected directly on the next start. `forgetRemote()` forgets it.
 
+## Example: VarioPad
+
+In VarioPad each of the ten controls can be given an action. This is the settings screen with a connected AeroRemote (labels in German). "Taste n" is field n − 1 in the table below, so Taste 1 is the upper joystick up and Taste 10 is pressing the lower joystick.
+
+<img src="docs/variopad-settings.jpg" alt="VarioPad settings with the AeroRemote button layout" width="600">
+
 ## The interface in detail
 
 The AeroRemote uses the standard Bluetooth services, no proprietary protocol.
