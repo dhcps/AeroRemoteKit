@@ -288,9 +288,9 @@ extension AeroRemote: CBCentralManagerDelegate {
     }
 
     nonisolated public func centralManager(_ c: CBCentralManager, didDiscover p: CBPeripheral, advertisementData: [String: Any], rssi: NSNumber) {
+        let advertisedName = advertisementData[CBAdvertisementDataLocalNameKey] as? String ?? p.name
         MainActor.assumeIsolated {
             guard running, peripheral?.state != .connected else { return }
-            let advertisedName = advertisementData[CBAdvertisementDataLocalNameKey] as? String ?? p.name
             switch Self.access(forName: advertisedName) {
             case .flight:
                 guard peripheral?.identifier != p.identifier else { return }   // already connecting
