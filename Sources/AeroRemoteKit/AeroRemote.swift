@@ -8,6 +8,11 @@ import Observation
 /// The class only reads: buttons and battery level. Nothing is ever written to the remote except
 /// enabling notifications, which is the standard way to subscribe to a characteristic.
 ///
+/// The AeroRemote shows up under several names, one per purpose. Flight apps belong on "AeroRemote_AIOS_…".
+/// "AeroRemote_Config_…" is meant for the manufacturer's configuration website: the buttons work there too, but
+/// the remote switches itself off after a good 5 minutes. This class therefore only uses it as a last resort,
+/// see `usesConfigAccess`.
+///
 /// ```swift
 /// let remote = AeroRemote()
 /// remote.onButton = { index, kind in
@@ -31,9 +36,10 @@ public final class AeroRemote: NSObject {
 
     // MARK: Bluetooth identifiers
 
-    /// Service UUID the AeroRemote advertises. Used only to find it while scanning.
+    /// Configuration service, advertised by "AeroRemote_Config_…". Only used to find that access as a fallback;
+    /// nothing is ever read from or written to it.
     public static let advertisedService = CBUUID(string: "7594FE64-D18B-49EF-90FD-9EDCFAAC5304")
-    /// Bluetooth SIG "Automation IO" service and its "Digital" characteristic (the buttons).
+    /// Bluetooth SIG "Automation IO" service, advertised by "AeroRemote_AIOS_…", and its "Digital" characteristic (the buttons).
     public static let automationIOService = CBUUID(string: "1815")
     public static let digitalCharacteristic = CBUUID(string: "2A56")
     /// Bluetooth SIG "Battery" service and "Battery Level" characteristic (0…100 %).
@@ -47,6 +53,9 @@ public final class AeroRemote: NSObject {
     /// Battery level in percent, once read.
     public private(set) var battery: Int?
     public private(set) var transport: Transport?
+    /// Only the configuration access "AeroRemote_Config_…" could be found. The buttons work, but the remote switches
+    /// itself off after a good 5 minutes. Usually no button is set to AIOS on the manufacturer's configuration website.
+    public private(set) var usesConfigAccess = false
     /// iOS refused a read for missing authentication or encryption. The user must pair the remote
     /// (iOS shows the pairing dialog by itself; if it was dismissed, forget the device in Settings › Bluetooth).
     public private(set) var pairingRequested = false
@@ -77,9 +86,13 @@ public final class AeroRemote: NSObject {
     @ObservationIgnored public var repeatDelay = 0.4
     @ObservationIgnored public var repeatInterval = 0.15
     @ObservationIgnored public var longPressTime = 0.6
+    /// How long to wait for "AeroRemote_AIOS_…" once only the configuration access has been seen.
+    @ObservationIgnored public var configFallbackDelay: Duration = .seconds(10)
 
     // MARK: Private
 
+    /// Key given to `init`. Earlier versions stored the configuration access under it, so it is only cleared.
+    @ObservationIgnored private let oldStorageKey: String
     @ObservationIgnored private let storageKey: String
     @ObservationIgnored private var connectedSince = Date()
     @ObservationIgnored private var lastRaw = ""
@@ -87,6 +100,10 @@ public final class AeroRemote: NSObject {
     @ObservationIgnored private var holdTasks: [Int: Task<Void, Never>] = [:]
     @ObservationIgnored private var central: CBCentralManager?
     @ObservationIgnored private var peripheral: CBPeripheral?
+    @ObservationIgnored private var connectedID: UUID?
+    /// Configuration access seen while scanning, only for the fallback.
+    @ObservationIgnored private var configPeripheral: CBPeripheral?
+    @ObservationIgnored private var fallback: Task<Void, Never>?
     @ObservationIgnored private var buttons: CBCharacteristic?
     @ObservationIgnored private var pollTimer: Timer?
     @ObservationIgnored private var openReads = 0
@@ -95,7 +112,8 @@ public final class AeroRemote: NSObject {
     /// - Parameter storageKey: UserDefaults key under which the last connected remote is remembered,
     ///   so the next start reconnects to it directly. Pass nil to remember nothing.
     public init(storageKey: String? = "AeroRemoteKit.peripheral") {
-        self.storageKey = storageKey ?? ""
+        oldStorageKey = storageKey ?? ""
+        self.storageKey = storageKey.map { $0.isEmpty ? "" : $0 + ".flight" } ?? ""
         super.init()
     }
 
@@ -114,6 +132,8 @@ public final class AeroRemote: NSObject {
         pollTimer?.invalidate(); pollTimer = nil
         if let p = peripheral { central?.cancelPeripheralConnection(p) }
         central?.stopScan()
+        fallback?.cancel(); fallback = nil
+        configPeripheral = nil; usesConfigAccess = false
         peripheral = nil; buttons = nil; transport = nil
         releaseAll()
         state = .off
@@ -126,17 +146,51 @@ public final class AeroRemote: NSObject {
 
     // MARK: Connecting
 
+    enum Access { case flight, config, other }
+
+    /// Which access a device name stands for.
+    nonisolated static func access(forName name: String?) -> Access {
+        guard let name else { return .other }   // the name often arrives with a later packet
+        if name.hasPrefix("AeroRemote_AIOS") { return .flight }
+        if name.hasPrefix("AeroRemote_Config") { return .config }
+        // "AeroRemote_XCTrack_…", "AeroRemote_HID_…" etc. speak other protocols. Other makers' remotes are fine.
+        return name.hasPrefix("AeroRemote_") ? .other : .flight
+    }
+
     private func search() {
         guard running, let c = central, c.state == .poweredOn else { return }
+        if !oldStorageKey.isEmpty { UserDefaults.standard.removeObject(forKey: oldStorageKey) }
         if !storageKey.isEmpty,
            let id = UserDefaults.standard.string(forKey: storageKey).flatMap(UUID.init(uuidString:)),
            let p = c.retrievePeripherals(withIdentifiers: [id]).first {
             connect(p)
-        } else if let p = c.retrieveConnectedPeripherals(withServices: [Self.automationIOService]).first {
+        } else if let p = c.retrieveConnectedPeripherals(withServices: [Self.automationIOService])
+            .first(where: { Self.access(forName: $0.name) == .flight }) {
             connect(p)
         }
         if peripheral == nil { state = .searching }
-        c.scanForPeripherals(withServices: [Self.advertisedService, Self.automationIOService])
+        scan(c)
+    }
+
+    private func scan(_ c: CBCentralManager) {
+        // With duplicates: the name often arrives with a later packet
+        c.scanForPeripherals(withServices: [Self.automationIOService, Self.advertisedService],
+                             options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
+    }
+
+    /// If only the configuration access shows up for a while, take that one: the buttons work there too.
+    private func startFallback() {
+        guard fallback == nil else { return }
+        let wait = configFallbackDelay
+        fallback = Task { [weak self] in
+            try? await Task.sleep(for: wait)
+            guard !Task.isCancelled, let self else { return }
+            self.fallback = nil
+            guard self.running, self.peripheral?.state != .connected, let p = self.configPeripheral else { return }
+            if let old = self.peripheral { self.central?.cancelPeripheralConnection(old) }
+            self.usesConfigAccess = true
+            self.connect(p)
+        }
     }
 
     private func connect(_ p: CBPeripheral) {
@@ -235,19 +289,35 @@ extension AeroRemote: CBCentralManagerDelegate {
 
     nonisolated public func centralManager(_ c: CBCentralManager, didDiscover p: CBPeripheral, advertisementData: [String: Any], rssi: NSNumber) {
         MainActor.assumeIsolated {
-            guard peripheral == nil else { return }
-            c.stopScan()
-            connect(p)
+            guard running, peripheral?.state != .connected else { return }
+            let advertisedName = advertisementData[CBAdvertisementDataLocalNameKey] as? String ?? p.name
+            switch Self.access(forName: advertisedName) {
+            case .flight:
+                guard peripheral?.identifier != p.identifier else { return }   // already connecting
+                if let old = peripheral { c.cancelPeripheralConnection(old) }
+                fallback?.cancel(); fallback = nil
+                usesConfigAccess = false
+                connect(p)
+                name = advertisedName
+            case .config:
+                configPeripheral = p
+                if !usesConfigAccess { startFallback() }
+            case .other:
+                break
+            }
         }
     }
 
     nonisolated public func centralManager(_ c: CBCentralManager, didConnect p: CBPeripheral) {
         MainActor.assumeIsolated {
+            guard p.identifier == peripheral?.identifier else { c.cancelPeripheralConnection(p); return }
+            fallback?.cancel(); fallback = nil
             state = .connected
-            name = p.name
+            connectedID = p.identifier
+            name = p.name ?? name
             connectedSince = Date(); log = []; lastRaw = ""
             onConnectionChange?(true)
-            if !storageKey.isEmpty { UserDefaults.standard.set(p.identifier.uuidString, forKey: storageKey) }
+            if !storageKey.isEmpty, !usesConfigAccess { UserDefaults.standard.set(p.identifier.uuidString, forKey: storageKey) }
             c.stopScan()
             p.discoverServices([Self.automationIOService, Self.batteryService])
         }
@@ -255,18 +325,28 @@ extension AeroRemote: CBCentralManagerDelegate {
 
     nonisolated public func centralManager(_ c: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
         MainActor.assumeIsolated {
-            pollTimer?.invalidate(); pollTimer = nil
-            buttons = nil; transport = nil; openReads = 0
-            releaseAll()
-            onConnectionChange?(false)
-            guard running else { return }
+            if connectedID == p.identifier {
+                connectedID = nil
+                pollTimer?.invalidate(); pollTimer = nil
+                buttons = nil; transport = nil; openReads = 0
+                releaseAll()
+                onConnectionChange?(false)
+            }
+            guard running, p.identifier == peripheral?.identifier else { return }   // else: an access we dropped
+            if usesConfigAccess {   // look for the flight access first again
+                usesConfigAccess = false
+                peripheral = nil; configPeripheral = nil
+                search()
+                return
+            }
             state = .connecting
+            scan(c)
             c.connect(p)   // right away: the AeroRemote switches itself off after about 60 s without a connection
         }
     }
 
     nonisolated public func centralManager(_ c: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) {
-        MainActor.assumeIsolated { if running { c.connect(p) } }
+        MainActor.assumeIsolated { if running, p.identifier == peripheral?.identifier { c.connect(p) } }
     }
 }
 

@@ -15,6 +15,7 @@ public struct AeroRemoteTestView: View {
                 LabeledContent("Name", value: remote.name ?? "–")
                 LabeledContent("Battery", value: remote.battery.map { "\($0) %" } ?? "–")
                 LabeledContent("Transport", value: remote.transport?.rawValue ?? "–")
+                if remote.usesConfigAccess { Text("Configuration access only: switches off after about 5 minutes").foregroundStyle(.orange) }
                 if remote.pairingRequested { Text("iOS asks for pairing").foregroundStyle(.orange) }
             }
             Section("Buttons") {
